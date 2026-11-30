@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <cstdlib>
 #include <limits>
 
 #include <QCoreApplication>
@@ -13,6 +15,8 @@
 #include <QTimer>
 
 #include "channel_access_context.h"
+#include <envDefs.h>
+#include <osiSock.h>
 #include "startup_timing.h"
 #include "statistics_tracker.h"
 
@@ -59,12 +63,82 @@ quint64 channelInstanceIdFromUserData(const void *userData)
   return static_cast<quint64>(reinterpret_cast<quintptr>(userData));
 }
 
-/* CA servers that have rejected a DBE_PROPERTY monitor. Some (the Arinax
- * MD3 Java device server) also drop the whole virtual circuit when they do,
- * and QtEDM re-requests metadata on every reconnect, so without this memory
- * each reconnect would provoke another rejection and another disconnect. */
+/* CA servers that do not accept DBE_PROPERTY monitors, keyed by resolved
+ * "a.b.c.d:port". Some (the Arinax MD3 Java device server) also drop the
+ * whole virtual circuit when they reject one, and QtEDM re-requests metadata
+ * on every reconnect, so without this memory each reconnect would provoke
+ * another rejection and another disconnect.
+ *
+ * Keys must be resolved addresses, not names: libca names a circuit by its
+ * dotted IP until the reverse lookup completes and by its DNS name after, so
+ * the same server appears under both names, sometimes within one session. */
 std::mutex gPropertyRejectMutex;
 std::unordered_set<std::string> gPropertyRejectingHosts;
+std::unordered_map<std::string, std::string> gCanonicalHostCache;
+std::once_flag gNoPropertyHostsOnce;
+
+/* "name[:port]" -> "a.b.c.d:port", resolving a host name once and caching
+ * the result. Falls back to the input if it cannot be resolved. */
+std::string canonicalHostKey(const std::string &name)
+{
+  {
+    std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
+    auto it = gCanonicalHostCache.find(name);
+    if (it != gCanonicalHostCache.end()) {
+      return it->second;
+    }
+  }
+  /* Resolve without holding the lock: this may do a DNS lookup. */
+  std::string key = name;
+  struct sockaddr_in addr;
+  const unsigned short defaultPort = static_cast<unsigned short>(
+      envGetInetPortConfigParam(&EPICS_CA_SERVER_PORT, 5064));
+  if (aToIPAddr(name.c_str(), defaultPort, &addr) == 0) {
+    char buf[64];
+    ipAddrToDottedIP(&addr, buf, sizeof(buf));
+    key = buf;
+  }
+  std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
+  gCanonicalHostCache.emplace(name, key);
+  return key;
+}
+
+/* QTEDM_NO_PROPERTY_HOSTS: servers known in advance not to support property
+ * monitors, as host names or addresses with optional ports, separated by
+ * commas or spaces. Saves the rejection and reconnect at startup. */
+void loadNoPropertyHostsFromEnvironment()
+{
+  const char *env = std::getenv("QTEDM_NO_PROPERTY_HOSTS");
+  if (!env) {
+    return;
+  }
+  std::string list(env);
+  size_t pos = 0;
+  while (pos < list.size()) {
+    size_t end = list.find_first_of(", \t", pos);
+    if (end == std::string::npos) {
+      end = list.size();
+    }
+    if (end > pos) {
+      const std::string name = list.substr(pos, end - pos);
+      const std::string key = canonicalHostKey(name);
+      {
+        std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
+        gPropertyRejectingHosts.insert(key);
+      }
+      fprintf(stderr,
+          "QtEDM: not using DBE_PROPERTY monitors for %s (%s), from "
+          "QTEDM_NO_PROPERTY_HOSTS\n", name.c_str(), key.c_str());
+    }
+    pos = end + 1;
+  }
+  fflush(stderr);
+}
+
+void ensureNoPropertyHostsLoaded()
+{
+  std::call_once(gNoPropertyHostsOnce, loadNoPropertyHostsFromEnvironment);
+}
 
 /* Returns true if the host was newly added. */
 bool markHostRejectsPropertyMonitors(const std::string &host)
@@ -72,8 +146,10 @@ bool markHostRejectsPropertyMonitors(const std::string &host)
   if (host.empty()) {
     return false;
   }
+  ensureNoPropertyHostsLoaded();
+  const std::string key = canonicalHostKey(host);
   std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
-  return gPropertyRejectingHosts.insert(host).second;
+  return gPropertyRejectingHosts.insert(key).second;
 }
 
 /* libca reports unattributed server errors with a context of the form
@@ -685,11 +761,13 @@ void SharedChannelManager::caExceptionCallback(exception_handler_args args)
 
 bool SharedChannelManager::hostRejectsPropertyMonitors(const char *hostName)
 {
-  if (!hostName) {
+  ensureNoPropertyHostsLoaded();
+  if (!hostName || !*hostName) {
     return false;
   }
+  const std::string key = canonicalHostKey(hostName);
   std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
-  return gPropertyRejectingHosts.count(hostName) != 0;
+  return gPropertyRejectingHosts.count(key) != 0;
 }
 
 void SharedChannelManager::accessRightsCallback(access_rights_handler_args args)
