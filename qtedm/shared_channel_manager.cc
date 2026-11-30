@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_set>
 #include <limits>
 
 #include <QCoreApplication>
@@ -55,6 +57,36 @@ void *callbackUserDataForInstanceId(quint64 instanceId)
 quint64 channelInstanceIdFromUserData(const void *userData)
 {
   return static_cast<quint64>(reinterpret_cast<quintptr>(userData));
+}
+
+/* CA servers that have rejected a DBE_PROPERTY monitor. Some (the Arinax
+ * MD3 Java device server) also drop the whole virtual circuit when they do,
+ * and QtEDM re-requests metadata on every reconnect, so without this memory
+ * each reconnect would provoke another rejection and another disconnect. */
+std::mutex gPropertyRejectMutex;
+std::unordered_set<std::string> gPropertyRejectingHosts;
+
+/* Returns true if the host was newly added. */
+bool markHostRejectsPropertyMonitors(const std::string &host)
+{
+  if (host.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
+  return gPropertyRejectingHosts.insert(host).second;
+}
+
+/* libca reports unattributed server errors with a context of the form
+ * "host=<name:port> ctx=<server message>" (cac::defaultExcep). */
+std::string hostFromExceptionContext(const char *ctx)
+{
+  static const char kPrefix[] = "host=";
+  if (!ctx || std::strncmp(ctx, kPrefix, sizeof(kPrefix) - 1) != 0) {
+    return std::string();
+  }
+  const char *begin = ctx + sizeof(kPrefix) - 1;
+  const char *end = std::strstr(begin, " ctx=");
+  return end ? std::string(begin, end) : std::string(begin);
 }
 
 } // namespace
@@ -493,23 +525,28 @@ void SharedChannelManager::requestControlInfo(SharedChannel *channel)
     return;
   }
 
-  /* A property subscription supplies initial metadata and subsequent
-   * changes even when the PV value itself stays constant. */
-  int status = ca_create_subscription(
-      controlType,
-      1,
-      channel->channelId,
-      DBE_PROPERTY,
-      &SharedChannelManager::controlInfoCallback,
-      callbackUserDataForInstanceId(channel->instanceId),
-      &channel->controlSubscriptionId);
+  int status = ECA_NORMAL;
 
-  if (status == ECA_NORMAL) {
-    scheduleDeferredFlush();
-  } else {
-    channel->controlSubscriptionId = nullptr;
-    qWarning() << "SharedChannelManager: metadata subscription failed for"
-               << channel->key.pvName << ":" << ca_message(status);
+  /* A property subscription supplies initial metadata and subsequent
+   * changes even when the PV value itself stays constant. Skip it for
+   * servers known to reject it (see caExceptionCallback). */
+  if (!hostRejectsPropertyMonitors(ca_host_name(channel->channelId))) {
+    status = ca_create_subscription(
+        controlType,
+        1,
+        channel->channelId,
+        DBE_PROPERTY,
+        &SharedChannelManager::controlInfoCallback,
+        callbackUserDataForInstanceId(channel->instanceId),
+        &channel->controlSubscriptionId);
+
+    if (status == ECA_NORMAL) {
+      scheduleDeferredFlush();
+    } else {
+      channel->controlSubscriptionId = nullptr;
+      qWarning() << "SharedChannelManager: metadata subscription failed for"
+                 << channel->key.pvName << ":" << ca_message(status);
+    }
   }
 
   /* Also read the metadata once. Not every CA server implements
@@ -612,6 +649,23 @@ void SharedChannelManager::caExceptionCallback(exception_handler_args args)
   static std::atomic<int> reported{0};
   constexpr int kMaxReported = 25;
 
+  /* A rejected monitor: remember the server so requestControlInfo() stops
+   * sending it DBE_PROPERTY subscriptions. QtEDM's value monitors are
+   * accepted by every server seen so far, so ECA_BADMONID is taken to mean
+   * the property monitor. If it ever meant something else, the cost is only
+   * losing live metadata updates from that server; the one-shot read still
+   * supplies the metadata. */
+  if (args.stat == ECA_BADMONID) {
+    std::string host = args.chid ? std::string(ca_host_name(args.chid))
+                                  : hostFromExceptionContext(args.ctx);
+    if (markHostRejectsPropertyMonitors(host)) {
+      fprintf(stderr,
+          "QtEDM: %s rejects DBE_PROPERTY monitors; using one-shot "
+          "metadata reads for its channels from now on\n", host.c_str());
+      fflush(stderr);
+    }
+  }
+
   const int n = reported.fetch_add(1) + 1;
   if (n > kMaxReported) {
     return;
@@ -627,6 +681,15 @@ void SharedChannelManager::caExceptionCallback(exception_handler_args args)
         kMaxReported);
   }
   fflush(stderr);
+}
+
+bool SharedChannelManager::hostRejectsPropertyMonitors(const char *hostName)
+{
+  if (!hostName) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(gPropertyRejectMutex);
+  return gPropertyRejectingHosts.count(hostName) != 0;
 }
 
 void SharedChannelManager::accessRightsCallback(access_rights_handler_args args)

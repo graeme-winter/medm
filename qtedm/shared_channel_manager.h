@@ -43,6 +43,10 @@ public:
    * single server that rejects a request takes the whole display down. */
   static void caExceptionCallback(struct exception_handler_args args);
 
+  /* True if the CA server at hostName ("host:port", as ca_host_name()
+   * reports it) has rejected a DBE_PROPERTY monitor this session. */
+  static bool hostRejectsPropertyMonitors(const char *hostName);
+
   /* Subscribe to a channel.
    *
    * @param pvName        PV name to connect to
