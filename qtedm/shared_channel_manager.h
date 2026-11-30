@@ -38,6 +38,11 @@ public:
   static SharedChannelManager &instance();
   static SharedChannelManager *instanceIfExists();
 
+  /* Channel Access exception handler, installed by ChannelAccessContext.
+   * Without one, libca's default handler calls abort() on any error, so a
+   * single server that rejects a request takes the whole display down. */
+  static void caExceptionCallback(struct exception_handler_args args);
+
   /* Subscribe to a channel.
    *
    * @param pvName        PV name to connect to

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -510,6 +511,20 @@ void SharedChannelManager::requestControlInfo(SharedChannel *channel)
     qWarning() << "SharedChannelManager: metadata subscription failed for"
                << channel->key.pvName << ":" << ca_message(status);
   }
+
+  /* Also read the metadata once. Not every CA server implements
+   * DBE_PROPERTY (the server rejects it, and the subscription then never
+   * delivers), so this guarantees limits, precision and enum strings arrive.
+   * Delivery is idempotent, so a server that does both is harmless. */
+  status = ca_array_get_callback(controlType, 1, channel->channelId,
+      &SharedChannelManager::controlInfoCallback,
+      callbackUserDataForInstanceId(channel->instanceId));
+  if (status == ECA_NORMAL) {
+    scheduleDeferredFlush();
+  } else {
+    qWarning() << "SharedChannelManager: metadata read failed for"
+               << channel->key.pvName << ":" << ca_message(status);
+  }
 }
 
 void SharedChannelManager::connectionCallback(connection_handler_args args)
@@ -583,6 +598,35 @@ void SharedChannelManager::controlInfoCallback(event_handler_args args)
   event.type = args.type;
   manager->queueCallbackEvent(std::move(event), args.dbr,
       callbackPayloadSize(args));
+}
+
+void SharedChannelManager::caExceptionCallback(exception_handler_args args)
+{
+  /* Runs on a CA thread. Must never abort: libca's default handler would.
+   *
+   * Some CA servers (for example the Java device server on the Arinax MD3)
+   * reject DBE_PROPERTY monitors and echo a request header that libca cannot
+   * match to the subscription, so the error arrives here with no channel
+   * rather than through the subscription callback. requestControlInfo()
+   * also issues a one-shot read, so metadata still arrives in that case. */
+  static std::atomic<int> reported{0};
+  constexpr int kMaxReported = 25;
+
+  const int n = reported.fetch_add(1) + 1;
+  if (n > kMaxReported) {
+    return;
+  }
+  fprintf(stderr, "QtEDM: CA exception: %s (%s) channel=%s op=%ld\n",
+      ca_message(args.stat) ? ca_message(args.stat) : "unknown",
+      args.ctx ? args.ctx : "no context",
+      args.chid ? ca_name(args.chid) : "none",
+      args.op);
+  if (n == kMaxReported) {
+    fprintf(stderr,
+        "QtEDM: %d CA exceptions reported; further ones are suppressed\n",
+        kMaxReported);
+  }
+  fflush(stderr);
 }
 
 void SharedChannelManager::accessRightsCallback(access_rights_handler_args args)

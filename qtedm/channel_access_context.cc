@@ -9,6 +9,7 @@
 
 #include <cadef.h>
 
+#include "shared_channel_manager.h"
 #include "startup_timing.h"
 
 namespace {
@@ -89,6 +90,15 @@ void ChannelAccessContext::initialize()
   if (status != ECA_NORMAL) {
     qWarning() << "Failed to initialize EPICS Channel Access context:" << ca_message(status);
     return;
+  }
+
+  /* Install our own exception handler: libca's default aborts the process
+   * on any server-reported error. */
+  status = ca_add_exception_event(
+      &SharedChannelManager::caExceptionCallback, nullptr);
+  if (status != ECA_NORMAL) {
+    qWarning() << "Failed to install Channel Access exception handler:"
+               << ca_message(status);
   }
 
   initialized_ = true;
